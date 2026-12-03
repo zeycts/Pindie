@@ -39,6 +39,8 @@ function snapshotPindieState(state: PindieState | null): PindieState | null {
 
   return {
     task: {
+      ...(task.instanceId === undefined ? {} : { instanceId: task.instanceId }),
+      ...(task.dispatchOrigin === undefined ? {} : { dispatchOrigin: { ...task.dispatchOrigin } }),
       goal: task.goal,
       constraints: [...task.constraints],
       successCriteria: task.successCriteria.map((criterion) => ({ ...criterion })),
@@ -89,6 +91,7 @@ function snapshotSubscriptionUsage(
 }
 
 export interface PindiePresentationReader {
+  readCommittedState?(): Promise<PindieState>;
   snapshot(): PindiePresentationSnapshot;
 }
 

@@ -7,7 +7,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 
 import { projectProviderFailure, type ProviderFailureEvidence } from "./assistant-error.ts";
+import { isPindieRunBaselineMessage } from "./context.ts";
 import { classifyHumanSignal } from "./human-signal.ts";
+import { controlExecutionEpoch } from "./control-request-evidence.ts";
+import { currentControlTaskWitness, withControlTaskWitness, type ControlTaskWitness } from "./control-task-origin.ts";
+import type { PindieTask } from "./state.ts";
 import { projectControlQuota } from "./control-quota.ts";
 import { PINDIE_QUOTA_RESUME_TYPE } from "./quota-resume-supervisor.ts";
 import {
@@ -66,6 +70,8 @@ export interface PindieControlSnapshot {
     readonly authority: PindieUiProjection["status"]["semanticAuthority"];
     readonly taskStatus: PindieUiProjection["status"]["taskStatus"];
     readonly taskGoal: string | null;
+    /** Identity only; not proof this dispatch owns the Task. */
+    readonly taskInstanceId?: string;
     readonly blockers: readonly string[];
     readonly questions: readonly string[];
     readonly verificationStatus: PindieUiProjection["status"]["verificationStatus"];
@@ -90,6 +96,8 @@ export interface PindieControlSnapshot {
 
 export interface PindieControlClientOptions {
   readonly createLease?: () => string;
+  /** Observe versioned dispatch facts; never authorize or delay a Run. */
+  readonly onSnapshot?: (snapshot: PindieControlSnapshot) => void;
   /** Headless client binding; Pi emits session_start when this completes. */
   readonly bindActiveSession?: () => Promise<void>;
 }
@@ -321,6 +329,7 @@ export class PindieControlClient {
   private readonly runtime: PiRuntimeAdapter;
   private readonly presentation: PindieControlPresentationLease;
   private readonly createLease: () => string;
+  private readonly onSnapshot?: (snapshot: PindieControlSnapshot) => void;
   private readonly bindActiveSession?: () => Promise<void>;
   private binding: ControlBinding | null = null;
   private nextBindingGeneration = 0;
@@ -334,6 +343,7 @@ export class PindieControlClient {
   private readonly runs = new Map<string, RunRecord>();
   private nextRunSequence = 1;
   private activeRunId: string | null = null;
+  private activeTaskWitness: ControlTaskWitness | undefined;
   /**
    * Incident anchors observed on a resume message before its successor Run
    * started; applied at the next `agent_start`.
@@ -351,6 +361,7 @@ export class PindieControlClient {
     this.runtime = runtime;
     this.presentation = presentation;
     this.createLease = options.createLease ?? randomUUID;
+    this.onSnapshot = options.onSnapshot;
     this.bindActiveSession = options.bindActiveSession;
   }
 
@@ -375,6 +386,21 @@ export class PindieControlClient {
     this.requireActiveBinding();
     this.refresh();
     return this.currentSnapshot!;
+  }
+
+  async readCommittedTaskForReport(): Promise<{ snapshot: PindieControlSnapshot; task: PindieTask } | null> {
+    const before = this.observe();
+    const binding = this.requireActiveBinding();
+    const reader = this.presentation.current();
+    if (before.semantic.authority === "unavailable" || before.semantic.taskInstanceId === undefined ||
+        before.semantic.authority === "presentation-unavailable" || !reader?.readCommittedState) return null;
+    const committed = await reader.readCommittedState();
+    if (this.binding !== binding || this.presentation.current() !== reader) return null;
+    const snapshot = this.observe();
+    const task = committed.task;
+    if (!task?.dispatchOrigin || task.instanceId !== snapshot.semantic.taskInstanceId ||
+        snapshot.semantic.authority === "unavailable" || snapshot.semantic.authority === "presentation-unavailable") return null;
+    return { snapshot, task };
   }
 
   readTimeline(request: { readonly limit?: number } = {}): {
@@ -497,6 +523,7 @@ export class PindieControlClient {
     readonly text: string;
     readonly timing?: PindieControlInputTiming;
     readonly sessionName?: string;
+    readonly requestId?: string; // internal: reserved by the workspace, never read from prompt text
   }): Promise<PindieControlInputResult> {
     const binding = this.requireLease(request.lease);
     const text = request.text.trim();
@@ -526,9 +553,17 @@ export class PindieControlClient {
     // Identity exists before Pi can start the Run so agent_start can attach it.
     const accepted = this.beginDispatch(text, delivery, snapshot.revision);
     let refused = false;
+    if (delivery !== "prompt" && this.activeTaskWitness) this.activeTaskWitness.invalid = true;
     try {
       if (delivery === "prompt") {
-        await this.launchPrompt(text, accepted, () => { refused = true; }, nameStartedPrompt);
+        const witness: ControlTaskWitness | undefined = request.requestId && snapshot.project.root !== null &&
+          snapshot.runtime.idle && !snapshot.runtime.streaming && !snapshot.runtime.compacting &&
+          snapshot.runtime.automaticWorkSettled && snapshot.runtime.pendingMessageCount === 0 && snapshot.recovery.quotaWaiting === null
+          ? { projectRoot: snapshot.project.root, epoch: controlExecutionEpoch(binding.lease),
+              requestId: request.requestId, dispatchId: accepted.dispatchId,
+              accepted: false, invalid: false, runId: null, userInputs: 0, sawBaseline: false, sawAssistant: false, claimed: false }
+          : undefined;
+        await this.launchPrompt(text, accepted, () => { refused = true; }, nameStartedPrompt, witness);
         this.requireSameBinding(binding);
       } else if (delivery === "steer") {
         const disposition = await this.runtime.steer(text);
@@ -839,6 +874,8 @@ export class PindieControlClient {
 
   dispose(): void {
     if (this.disposed) return;
+    if (this.activeTaskWitness) this.activeTaskWitness.invalid = true;
+    this.activeTaskWitness = undefined;
     const snapshot = this.currentSnapshot;
     this.resolveAllWaiters({ reason: "binding_changed", snapshot });
     this.disposed = true;
@@ -1082,6 +1119,29 @@ export class PindieControlClient {
    * A ledger failure must never perturb the Run; the caller isolates this call.
    */
   private recordDispatchEvent(event: AgentSessionEvent): void {
+    const witness = this.activeTaskWitness;
+    if (witness !== undefined) {
+      // This association is intentionally narrower than output attribution.
+      // Any extra native input, unknown context, continuation or queue taints it.
+      if (event.type === "message_start") {
+        if (event.message.role === "user") {
+          witness.userInputs++;
+          if (witness.userInputs !== 1 || currentControlTaskWitness() !== witness) witness.invalid = true;
+        } else if (event.message.role === "custom") {
+          // The owning Pindie extension always adds the hidden pre-Run
+          // baseline. Permit it once in the initial batch, not arbitrary cues.
+          if (!witness.sawBaseline && !witness.sawAssistant && witness.userInputs === 1 &&
+              currentControlTaskWitness() === witness && isPindieRunBaselineMessage(event.message)) {
+            witness.sawBaseline = true;
+          } else witness.invalid = true;
+        } else if (event.message.role === "assistant") {
+          witness.sawAssistant = true;
+        }
+      }
+      if (event.type === "queue_update" && (event.steering.length || event.followUp.length)) witness.invalid = true;
+      if (event.type === "agent_start" || event.type === "agent_settled") witness.invalid = true;
+      if (event.type === "agent_settled") this.activeTaskWitness = undefined;
+    }
     if (event.type === "agent_start") {
       const binding = this.binding;
       if (binding === null) return;
@@ -1100,6 +1160,15 @@ export class PindieControlClient {
           aborted: false,
         });
         this.activeRunId = runId;
+        const prospective = currentControlTaskWitness();
+        if (prospective?.accepted && !prospective.invalid && prospective.runId === null &&
+            prospective.epoch === controlExecutionEpoch(binding.lease) &&
+            this.records.some((record) => record.dispatchId === prospective.dispatchId && record.deliveryConfirmed) &&
+            this.records.filter((record) => record.runIds.length === 0 && !record.discardedBeforeConsumption &&
+              !record.executionRejected).length === 1) {
+          prospective.runId = runId;
+          this.activeTaskWitness = prospective;
+        }
       }
       // Independent new dispatches attach to this Run.
       for (const record of this.records) {
@@ -1443,6 +1512,7 @@ export class PindieControlClient {
     record: DispatchRecord,
     onRefused: () => void,
     nameStartedPrompt?: () => void,
+    witness?: ControlTaskWitness,
   ): Promise<void> {
     const binding = this.binding;
     let reportPreflight!: (accepted: boolean) => void;
@@ -1459,10 +1529,11 @@ export class PindieControlClient {
     let pending: Promise<void>;
     record.executionPending = true;
     try {
-      pending = this.runtime.prompt(text, {
+      const prompt = () => this.runtime.prompt(text, {
         // Pi 0.99 distinguishes extension-consumed input from an actual run/queue.
         preflightResult: (disposition) => {
           if (preflightReported) return;
+          if (witness) witness.accepted = disposition === "started" && currentControlTaskWitness() === witness;
           const accepted = disposition === "started" || disposition === "queued";
           acceptedByPi = accepted;
           record.deliveryConfirmed = accepted;
@@ -1485,6 +1556,7 @@ export class PindieControlClient {
           reportPreflight(accepted);
         },
       } satisfies PromptOptions);
+      pending = witness ? withControlTaskWitness(witness, prompt) : prompt();
     } catch (error) {
       record.executionPending = false;
       if (!acceptedByPi) onRefused();
@@ -1553,6 +1625,8 @@ export class PindieControlClient {
   }
 
   private beforeSessionInvalidate(): void {
+    if (this.activeTaskWitness) this.activeTaskWitness.invalid = true;
+    this.activeTaskWitness = undefined;
     this.resolveAllWaiters({ reason: "binding_changed", snapshot: this.currentSnapshot });
     this.binding?.unsubscribe();
     this.binding = null;
@@ -1567,6 +1641,8 @@ export class PindieControlClient {
 
   private async rebindSession(): Promise<void> {
     if (this.disposed) return;
+    if (this.activeTaskWitness) this.activeTaskWitness.invalid = true;
+    this.activeTaskWitness = undefined;
     this.binding?.unsubscribe();
     this.binding = null;
     this.projection = null;
@@ -1695,13 +1771,17 @@ export class PindieControlClient {
     const next = this.project(binding, presentation, this.projection);
     const fingerprint = `${controlFingerprint(next)}\u0000${timelineObservationFingerprint(this.projection.timeline)}`;
 
-    if (force || fingerprint !== this.lastFingerprint) {
+    const changed = force || fingerprint !== this.lastFingerprint;
+    if (changed) {
       this.revision += 1;
       this.lastFingerprint = fingerprint;
     }
 
     this.currentSnapshot = { ...next, revision: this.revision };
     this.notifyWaiters(binding, this.currentSnapshot);
+    if (changed) {
+      try { this.onSnapshot?.(this.currentSnapshot); } catch { /* Evidence cannot change delivery or settlement. */ }
+    }
   }
 
   private project(
@@ -1763,6 +1843,7 @@ export class PindieControlClient {
         authority: projection.status.semanticAuthority,
         taskStatus: projection.status.taskStatus,
         taskGoal: task?.goal ?? null,
+        ...(task?.instanceId === undefined ? {} : { taskInstanceId: task.instanceId }),
         blockers: task ? [...task.openLoops.blockers] : [],
         questions: task ? [...task.openLoops.questions] : [],
         verificationStatus: projection.status.verificationStatus,

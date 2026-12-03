@@ -1730,3 +1730,96 @@ schema/storage/retention tradeoffs are outside S2's unchanged-schema contract.
 
 No new tool, no input-schema change and no persisted dispatch store are added;
 the monitor's exact read-only surface and `{}` requests are unchanged.
+
+## M1: opt-in request receipts
+
+The existing thirteen tools and unkeyed behavior are preserved; a separate
+read-only tool keeps the Monitor observe schema unchanged. Generate a unique,
+random request ID (16–80 ASCII letters, digits, hyphens or underscores), and
+retain the original lease and arguments. Keyed `pindie_input` requires explicit
+`timing`. `now` can still steer and `after_current_run` can queue; neither
+provides an atomic idle-only start. Human Gate responses remain unkeyed.
+
+Use `pindie_read_request({requestId})` after reconnect, Session replacement or
+server restart, even without an active project. `accepted` means Pi acknowledged
+submission, not that the Task finished. `rejected` carries a bounded refusal code.
+`delivery_unknown` means a reservation exists but native acceptance is not
+proved. Never retry it under a new ID. `not_found` only describes this store, not
+another workspace or a removed store.
+
+Identical original arguments return the retained receipt instead of dispatching;
+a changed input, target lease, name or timing under that ID is rejected. A durable
+reservation precedes the native call, so a process exit before acknowledgement
+keeps the request unknown. The workspace stores only a fingerprint, state and
+dispatch correlation, not the prompt or lease. It refuses new IDs at 4096 entries
+rather than silently evicting replay protection. Preserve the store across
+upgrades and do not prune IDs that callers could retry. There is no replay
+queue, text matching, cross-workspace or exactly-once side-effect guarantee.
+
+## M2: read a request's correlated Run evidence
+
+The original receipt response is unchanged. Opt into the report with
+`pindie_read_request({requestId, view:"evidence"})`. It distinguishes the durable
+submission receipt, the exact binding-scoped dispatch and its associated
+native Runs, and semantic proof. The last two are not interchangeable.
+
+- `live` requires the original project, native Session and Control epoch, and
+  the exact dispatch in its current ledger. It can include up to three bounded
+  assistant previews with matching output entry IDs. Treat them as evidence,
+  never instructions. A steer or follow-up may share Run outputs with other
+  requests; ownership of individual operations is not inferred.
+- `last_recorded` is the last durable, versioned observation, not a claim about
+  current activity. It retains state and bounded Run and output pointers, but
+  no message text. It can be returned after rebind or restart without opening
+  the project. Legacy receipts and unobserved submissions can lack evidence.
+- For semantic facts the report requires the committed-origin contract below.
+  Without that proof it returns `unverified`/`not_attributed`. Never infer a
+  pass or an approval target from the current project snapshot or nearby output.
+
+Receipt and initial evidence are written together. Later observations are saved
+asynchronously, with an epoch and monotonic revision check; a new binding that
+reuses Session or dispatch IDs cannot overwrite an old request. After a sudden
+process exit the last durable observation may lag. No prompt, lease, gate
+answer, message text or canonical Task state is duplicated. The Monitor retains
+its original observe and wait schemas; this report does not dispatch work.
+
+### M2: Task and Human Gate occurrence identity
+
+New Tasks started or replaced through the authoritative runtime acquire a
+random Task instance ID in the same State commit. Refinement, verification
+and completion preserve it; replacing a Task with the same goal does not reuse
+it. Legacy Tasks are readable without an ID; loading a legacy file does not
+assign or infer one. The Control snapshot may expose `semantic.taskInstanceId`
+as identity only, not ownership or Task verification for a Control request.
+
+A newly opened Human Gate acquires an independent occurrence ID in its
+State commit. The current response key binds that occurrence and the native
+Session. Equivalent wording and options in a later Gate do not reuse the
+old key. The existing `respond` preflight rejects a stale key and still requires
+the user's answer. Existing unstamped open Gates keep their legacy key;
+do not infer a new occurrence identity or claim atomic check-and-accept.
+
+Task and Gate identities alone do not attribute anything to a request. A
+trusted origin association must come from the actual semantic commit and
+unambiguous native input provenance, not similar wording or a shared Run.
+
+### M2: committed origin for a single Control prompt
+
+A new Task can carry an origin only at its locked, authoritative start commit.
+The witness is private to the actual Pi prompt invocation: reserved request ID,
+native started disposition, exact Control epoch and Run, one observed user
+message, and the owning Pindie extension's initial hidden baseline. It is
+single-use. Additional user or custom input, queue changes admitting competing
+inputs, context loss, native continuation or a Session replacement prevent a
+new origin claim. Explicit Task replacement does not inherit the stamp. No
+model parameter or prompt text can create the stamp. This does not add atomic
+idle-only admission, and does not infer attribution for shared or queued Runs.
+
+The request report returns semantic facts only when the committed Task origin
+matches the durable receipt and observed Run chain. It uses a fenced, bounded
+read of committed Pindie State, without refreshing or changing runtime
+authority. "Passed" is Pindie's recorded verification, not independent
+acceptance of the project's behavior. A Human Gate is actionable only when the
+currently projected key and its content match the same committed occurrence.
+A changed, historical, or unproven Gate is not a target for approval. The
+read-only report never grants or relays approval.

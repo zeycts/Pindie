@@ -57,7 +57,7 @@ test("monitor accepts old observation or exact optional read-only views, rejecti
   }
 });
 
-test("pinned Streamable HTTP monitor adapter verifies 13-tool service and decodes only the read-only projection", async () => {
+test("pinned Streamable HTTP monitor adapter accepts additive tools and decodes only the read-only projection", async () => {
   const root = await mkdtemp(join(tmpdir(), "pindie-monitor-client-"));
   const project = join(root, "Modeloom"); await mkdir(project);
   const snapshot: MonitorSnapshot = {
@@ -90,7 +90,7 @@ test("pinned Streamable HTTP monitor adapter verifies 13-tool service and decode
     monitor = await PindieControlMonitorClient.connect();
     await peer.connect(new (await import("@modelcontextprotocol/client")).StreamableHTTPClientTransport(resolvePindieControlMonitorEndpoint()));
     const { tools } = await peer.listTools();
-    assert.equal(tools.length, 13);
+    assert.equal(tools.length, 14);
     assert.deepEqual((await monitor.observe()), { state: "no_active_project", activeProject: null });
     await peer.callTool({ name: "pindie_open_project", arguments: { project: "Modeloom" } });
     current = snapshot;

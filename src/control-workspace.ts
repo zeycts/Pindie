@@ -1,8 +1,11 @@
 import { lstat, mkdir, readdir, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
-import { PindieControlClient, type PindieControlSnapshot } from "./control-client.ts";
+import { PindieControlClient, PindieControlError, type PindieControlSnapshot } from "./control-client.ts";
+import { controlExecution, controlExecutionEpoch, type ControlRequestReport, type ControlRequestSemantic, type ControlStoredExecution } from "./control-request-evidence.ts";
+import { getTaskStatus, getVerificationStatus } from "./state.ts";
 import { createPindieHost, type PindieHost, type PindieHostOptions } from "./host.ts";
+import { CONTROL_RECEIPT_DIRECTORY, ControlRequestStore, controlInputFingerprint, type ControlRequestReceipt } from "./control-request-store.ts";
 
 export type PindieWorkspaceErrorCode = "no_active_project" | "invalid_project" | "project_not_found" | "project_exists" | "project_create_failed" | "project_switch_unsafe" | "project_open_failed";
 
@@ -41,11 +44,15 @@ export class PindieControlWorkspace {
   private closing = false;
   private closePromise: Promise<void> | undefined;
   readonly workspaceRoot: string;
+  private readonly requestStore: ControlRequestStore;
+  private readonly evidenceOwners = new Map<string, { requestId: string; epoch: string; project: string; last: string }>();
+  private evidenceTail: Promise<void> = Promise.resolve();
 
   private readonly options: PindieControlWorkspaceOptions;
   private constructor(options: PindieControlWorkspaceOptions, root: string) {
     this.options = options;
     this.workspaceRoot = root;
+    this.requestStore = new ControlRequestStore(root);
   }
 
   static async create(options: PindieControlWorkspaceOptions): Promise<PindieControlWorkspace> {
@@ -60,7 +67,7 @@ export class PindieControlWorkspace {
   }
 
   private childPath(name: string): string {
-    if (typeof name !== "string" || !name || name === "." || name === ".." || isAbsolute(name) ||
+    if (typeof name !== "string" || !name || name === "." || name === ".." || name.toLowerCase() === CONTROL_RECEIPT_DIRECTORY || isAbsolute(name) ||
         name.includes("/") || name.includes("\\") || name.includes("\0")) {
       throw new PindieWorkspaceError("invalid_project", "Project must be a direct child name.");
     }
@@ -71,7 +78,7 @@ export class PindieControlWorkspace {
     const child = this.childPath(name);
     try {
       const path = await realpath(child);
-      if (dirname(path) !== this.workspaceRoot || !(await stat(path)).isDirectory()) {
+      if (dirname(path) !== this.workspaceRoot || basename(path).toLowerCase() === CONTROL_RECEIPT_DIRECTORY || !(await stat(path)).isDirectory()) {
         throw new PindieWorkspaceError("invalid_project", "Project must resolve to a direct workspace child directory.");
       }
       return path;
@@ -115,6 +122,139 @@ export class PindieControlWorkspace {
     return this.serialize(() => {
       if (!this.slot) throw new PindieWorkspaceError("no_active_project", "Open a project first.");
       return action(this.slot.client);
+    });
+  }
+
+  readRequest(requestId: string): Promise<ControlRequestReceipt> {
+    return this.requestStore.lookup(requestId);
+  }
+
+  async readRequestReport(requestId: string): Promise<ControlRequestReport> {
+    const receipt = await this.requestStore.lookup(requestId);
+    let semantic: ControlRequestSemantic = { task: "unverified", verification: "not_attributed", humanGate: "not_attributed" };
+    if (receipt.state === "not_found" || receipt.dispatchId === undefined)
+      return { receipt, semantic, evidence: { source: "unavailable", reason: "no_dispatch_receipt" } };
+    const recorded = await this.requestStore.lookupExecution(requestId);
+    if (recorded === null || recorded.execution.dispatchId !== receipt.dispatchId)
+      return { receipt, semantic, evidence: { source: "unavailable", reason: "no_correlated_observation" } };
+
+    const slot = this.slot;
+    if (slot?.name === recorded.execution.project) {
+      try {
+        const proof = await slot.client.readCommittedTaskForReport().catch(() => null);
+        if (this.slot !== slot) return { receipt, semantic, evidence: { source: "last_recorded",
+          attribution: "run_not_task", execution: recorded.execution, outputPreviews: [] } };
+        const current = proof?.snapshot ?? slot.client.observe();
+        const task = proof?.task;
+        const origin = task?.dispatchOrigin;
+        const provenRunIds = current.session.id === recorded.execution.sessionId &&
+            controlExecutionEpoch(current.lease) === recorded.epoch
+          ? current.dispatches.find((item) => item.dispatchId === receipt.dispatchId)?.runIds ?? recorded.execution.runIds
+          : recorded.execution.runIds;
+        if (task?.instanceId && origin?.requestId === requestId && origin.epoch === recorded.epoch &&
+            origin.dispatchId === receipt.dispatchId && provenRunIds.includes(origin.runId)) {
+          const gate = current.semantic.humanGate;
+          const committedGate = task.humanGate;
+          const occurrence = committedGate?.occurrenceId;
+          const criteria = new Set(task.successCriteria.map((item) => item.id));
+          const covered = task.verification.stale ? new Set<string>() : new Set(task.verification.checks
+            .filter((check) => check.status === "passed").flatMap((check) => check.covers.filter((id) => criteria.has(id))));
+          semantic = {
+            task: { source: "committed_origin", instanceId: task.instanceId, originRunId: origin.runId, status: getTaskStatus({ task }) },
+            verification: { source: "pindie_task", status: getVerificationStatus(task), progress: { covered: covered.size, total: criteria.size } },
+            humanGate: gate && committedGate && occurrence && gate.key === `human-gate:${current.session.id}:occurrence:${occurrence}` &&
+                gate.question === committedGate.question && gate.kind === committedGate.kind &&
+                JSON.stringify(gate.options ?? []) === JSON.stringify(committedGate.options ?? [])
+              ? { ...gate, source: "current_task_gate", taskInstanceId: task.instanceId, occurrenceId: occurrence }
+              : "not_attributed",
+          };
+        }
+        if (current.session.id === recorded.execution.sessionId &&
+            controlExecutionEpoch(current.lease) === recorded.epoch) {
+          const dispatch = current.dispatches.find((item) => item.dispatchId === receipt.dispatchId);
+          if (dispatch !== undefined) {
+            const execution = controlExecution(slot.name, current, dispatch).execution;
+            const allowed = new Set(execution.outputEntryIds);
+            const timeline = slot.client.readTimeline({ limit: 50 });
+            if (timeline.sessionId === current.session.id && timeline.revision === current.revision) {
+              const previews = timeline.timeline.flatMap((block) => block.type === "message" &&
+                block.role === "assistant" && allowed.has(block.id) && block.text.trim()
+                ? [{ entryId: block.id, text: block.text.slice(0, 1200).replace(/[\uD800-\uDBFF]$/, ""), truncated: block.text.length > 1200 }] : []).slice(-3);
+              return { receipt, semantic, evidence: { source: "live", attribution: "run_not_task",
+                execution, outputPreviews: previews } };
+            }
+          }
+        }
+      } catch { /* Cached observation remains factual even if the live source disappeared. */ }
+    }
+    return { receipt, semantic, evidence: { source: "last_recorded", attribution: "run_not_task",
+      execution: recorded.execution, outputPreviews: [] } };
+  }
+
+  private captureRequestEvidence(snapshot: PindieControlSnapshot): void {
+    if (this.evidenceOwners.size === 0) return;
+    const epoch = controlExecutionEpoch(snapshot.lease);
+    for (const [id, owner] of this.evidenceOwners) {
+      // A new epoch can reuse the native Session ID and running dispatch sequence.
+      if (epoch !== owner.epoch) this.evidenceOwners.delete(id);
+    }
+    for (const dispatch of snapshot.dispatches) {
+      const owner = this.evidenceOwners.get(dispatch.dispatchId);
+      if (owner === undefined) continue;
+      const record = controlExecution(owner.project, snapshot, dispatch);
+      const { observedRevision: _revision, ...facts } = record.execution;
+      const key = JSON.stringify(facts);
+      if (owner.last === key) continue;
+      owner.last = key;
+      this.evidenceTail = this.evidenceTail
+        .then(() => this.requestStore.advanceExecution(owner.requestId, record))
+        .catch(() => { if (owner.last === key) owner.last = ""; });
+    }
+  }
+
+  trackedInput(request: Parameters<PindieControlClient["input"]>[0] & { requestId: string }): Promise<ControlRequestReceipt> {
+    return this.serialize(async () => {
+      const { requestId, ...input } = request;
+      if (!input.text.trim() || input.timing === undefined)
+        throw new PindieControlError("invalid_request", "Tracked input requires nonempty text and explicit timing.");
+      const fingerprint = controlInputFingerprint(input);
+      const prior = await this.requestStore.lookup(requestId, fingerprint);
+      if (prior.state !== "not_found") return prior;
+      if (!this.slot) throw new PindieWorkspaceError("no_active_project", "Open a project first.");
+      const { client, name: project } = this.slot;
+      const before = client.observe();
+      if (before.lease !== input.lease)
+        throw new PindieControlError("stale_control_lease", "Control lease no longer matches the active binding.", before);
+      const reservation = await this.requestStore.reserve(requestId, fingerprint);
+      if (!reservation.created) return reservation.receipt;
+      let receipt: Exclude<ControlRequestReceipt, { state: "not_found" }>;
+      let evidence: ControlStoredExecution | undefined;
+      try {
+        const response = await client.input({ ...input, requestId });
+        receipt = { requestId, state: "accepted", dispatchId: response.dispatch.dispatchId, delivery: response.delivery };
+        if (response.snapshot.lease === before.lease)
+          evidence = controlExecution(project, response.snapshot, response.dispatch);
+      } catch (error) {
+        if (error instanceof PindieControlError && !error.receipt &&
+            ["invalid_request", "stale_control_lease", "semantic_unavailable", "human_gate_required", "dispatch_backlog_full"].includes(error.code)) {
+          // Retain the reservation, even for a definitive refusal; the ID is never reusable.
+          return this.requestStore.finish({ requestId, state: "rejected", reason: error.code });
+        }
+        const visible = error instanceof PindieControlError ? error.receipt : undefined;
+        receipt = { requestId, state: "delivery_unknown", ...(visible
+          ? { dispatchId: visible.dispatchId, delivery: visible.delivery } : {}) };
+        const snapshot = error instanceof PindieControlError ? error.snapshot : null;
+        if (visible && snapshot?.lease === before.lease) {
+          const dispatch = snapshot.dispatches.find((item) => item.dispatchId === visible.dispatchId);
+          if (dispatch) evidence = controlExecution(project, snapshot, dispatch);
+        }
+      }
+      const stored = await this.requestStore.finish(receipt, evidence);
+      if (evidence) {
+        this.evidenceOwners.set(evidence.execution.dispatchId, { requestId, epoch: evidence.epoch, project, last: "" });
+        try { this.captureRequestEvidence(client.observe()); } catch { /* The initial receipt remains valid. */ }
+      }
+      return stored;
     });
   }
 
@@ -192,6 +332,7 @@ export class PindieControlWorkspace {
         });
         client = (this.options.createClient ?? ((h) => new PindieControlClient(h.runtime, h.presentation, {
           bindActiveSession: () => h.runtime.bindActiveSessionExtensions({ mode: "print" }),
+          onSnapshot: (snapshot) => this.captureRequestEvidence(snapshot),
         })))(host);
         await client.start();
         // Bootstrap and the initial projection must succeed before publication.
@@ -214,7 +355,8 @@ export class PindieControlWorkspace {
       this.closed = true;
       const slot = this.slot;
       this.slot = null;
-      if (slot) { try { slot.client.dispose(); } finally { await slot.host.dispose(); } }
+      try { if (slot) { try { slot.client.dispose(); } finally { await slot.host.dispose(); } } }
+      finally { await this.evidenceTail; this.evidenceOwners.clear(); }
     })();
     return this.closePromise;
   }

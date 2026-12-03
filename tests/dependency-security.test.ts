@@ -41,7 +41,7 @@ test("Control caps nested tool input before schema validation and workspace disp
       assert.match(JSON.stringify(result.content), /maximum of 64 elements/);
     }
     assert.equal(observed, 0);
-    assert.equal((await peer.listTools()).tools.length, 13);
+    assert.equal((await peer.listTools()).tools.length, 14);
     assert.equal((await peer.callTool({ name: "pindie_observe", arguments: {} })).isError, undefined);
     assert.equal(observed, 1);
   } finally { await peer.close(); await server.close(); }
@@ -68,7 +68,7 @@ test("Control rejects oversized fixed and chunked HTTP bodies and remains discov
     const peer = new Client({ name: "after-rejection", version: "1" });
     try {
       await peer.connect(new StreamableHTTPClientTransport(url));
-      assert.equal((await peer.listTools()).tools.length, 13);
+      assert.equal((await peer.listTools()).tools.length, 14);
       // A substantial ordinary prompt still reaches Control, not the body limiter.
       const result = await peer.callTool({ name: "pindie_input", arguments: { lease: "unused", text: "x".repeat(64 * 1024) } });
       assert.equal(result.structuredContent?.code, "no_active_project");

@@ -3189,3 +3189,25 @@ test("an unrelated prompt after a terminal error does not inherit the failed dis
     assert.deepEqual(control.observe().dispatches[1]?.runIds, ["independent-session:run:2"]);
   } finally { control.dispose(); }
 });
+
+test("Control rejects an earlier approval key when the same question reopens in the same binding", async () => {
+  const session=fakeSession("session-1",branchEntries());
+  const runtime=new PiRuntimeAdapter(fakeNativeRuntime(session).runtime);
+  const question={kind:"approval",question:"Apply the reviewed change?",options:["Approve","Reject"]} as const;
+  const gate=(occurrenceId:string):HumanGate=>({...question,options:[...question.options],occurrenceId});
+  let state=activeState(gate("00000000-0000-4000-8000-000000000001"));
+  state.task!.instanceId="00000000-0000-4000-8000-000000000003";
+  const control=new PindieControlClient(runtime,{current:()=>({snapshot:()=>presentationFor(state)})},
+    {createLease:()=>"same-lease"});
+  await control.start();
+  try {
+    const first=control.observe();
+    assert.equal(first.semantic.taskInstanceId,state.task!.instanceId);
+    state={task:{...state.task!,humanGate:gate("00000000-0000-4000-8000-000000000002")}};
+    const second=control.observe();
+    assert.notEqual(second.semantic.humanGate!.key,first.semantic.humanGate!.key);
+    await assert.rejects(control.respond({lease:first.lease,gateKey:first.semantic.humanGate!.key,response:"Approve"}),
+      (error:unknown)=>error instanceof PindieControlError && error.code==="human_gate_mismatch");
+    assert.deepEqual(session.prompts,[]);
+  } finally {control.dispose();}
+});

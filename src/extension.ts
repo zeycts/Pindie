@@ -298,6 +298,10 @@ function registerComposedPindieExtension(
     uiEnabled: featureSelection.presentation,
   });
   const presentationReader: PindiePresentationReader = {
+    readCommittedState: () => runBoundedOperation({
+      label: "Inspect committed Pindie State for request evidence", timeoutMs: 1500,
+      run: (signal) => runtime.inspectCommittedState(signal),
+    }),
     snapshot: () => presentation.snapshot(),
   };
   // Waiting-gated behavior uses `quotaResumeWaiting` (waiting phase only); the
