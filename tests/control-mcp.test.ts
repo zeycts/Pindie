@@ -58,7 +58,7 @@ test("MCP preserves uncertain delivery receipts and read-only retry guidance wit
       assert.deepEqual(JSON.parse((result.content as { text: string }[])[0]!.text), result.structuredContent);
     }
     const { tools } = await wire.peer.listTools();
-    assert.equal(tools.length, 13);
+    assert.equal(tools.length, 14);
     assert.match(tools.find(({ name }) => name === "pindie_input")!.description!, /do not resend/);
     assert.match(tools.find(({ name }) => name === "pindie_wait")!.description!, /never resend input/);
   } finally { await wire.close(); await workspace.close(); await cleanup(); }
@@ -139,22 +139,22 @@ test("bounded deterministic direct-child discovery and name validation", async (
   } finally { await cleanup(); }
 });
 
-test("MCP exposes exactly thirteen tools, no-active state and structured fail-closed writes", async () => {
+test("MCP exposes exactly fourteen tools, no-active state and structured fail-closed writes", async () => {
   const { root, cleanup } = await fixture();
   const workspace = await PindieControlWorkspace.create({ workspaceRoot: root });
   const wire = await linked(workspace);
   try {
     const { tools } = await wire.peer.listTools();
     assert.deepEqual(tools.map((tool) => tool.name), [
-      "pindie_observe", "pindie_input", "pindie_respond", "pindie_stop",
+      "pindie_observe", "pindie_read_request", "pindie_input", "pindie_respond", "pindie_stop",
       "pindie_fresh_session", "pindie_configure", "pindie_list_projects", "pindie_open_project", "pindie_create_project",
       "pindie_list_sessions", "pindie_switch_session", "pindie_read_timeline", "pindie_wait",
     ]);
     assert.deepEqual(tools.map((tool) => [tool.annotations?.readOnlyHint, tool.annotations?.destructiveHint]), [
-      [true, false], [false, false], [false, true], [false, true], [false, true], [false, false], [true, false], [false, true], [false, false],
+      [true, false], [true, false], [false, false], [false, true], [false, true], [false, true], [false, false], [true, false], [false, true], [false, false],
       [true, false], [false, true], [true, false], [true, false],
     ]);
-    assert.deepEqual(tools.map((tool) => tool.annotations?.openWorldHint), Array(13).fill(false));
+    assert.deepEqual(tools.map((tool) => tool.annotations?.openWorldHint), Array(14).fill(false));
     const create = tools.find((tool) => tool.name === "pindie_create_project")!;
     assert.deepEqual(create.inputSchema.required, ["project"]);
     assert.deepEqual(Object.keys(create.inputSchema.properties ?? {}), ["project"]);
@@ -214,7 +214,7 @@ test("MCP orchestration metadata preserves the old API and communicates per-tool
   try {
     const { tools } = await wire.peer.listTools();
     const baseline: unknown = JSON.parse(await readFile(new URL("./fixtures/control-mcp-api-v0.1.json", import.meta.url), "utf8"));
-    assert.equal(tools.length, 13);
+    assert.equal(tools.length, 14);
     const schemas = withoutDescriptions(tools.map(({ name, inputSchema, annotations }) => ({ name, inputSchema, annotations }))) as { name: string; inputSchema: { properties: Record<string, unknown>; required: string[] } }[];
     const input = schemas.find(({ name }) => name === "pindie_input")!.inputSchema;
     assert.deepEqual(input.properties.sessionName, { type: "string", minLength: 1, maxLength: 512 });
@@ -223,11 +223,12 @@ test("MCP orchestration metadata preserves the old API and communicates per-tool
     assert.deepEqual(observe.properties.view, { type: "string", enum: ["snapshot", "models", "efficiency", "quota"] });
     // Only additive optional fields differ from the frozen old wire fixture.
     delete observe.properties.view;
-    delete input.properties.sessionName;
+    assert.deepEqual(input.properties.requestId, {type:"string",pattern:"^[A-Za-z0-9_-]{16,80}$"}); const receiptIndex = schemas.findIndex(({ name }: {name: string}) => name === "pindie_read_request"); assert.ok(receiptIndex >= 0); const receiptTool = schemas.splice(receiptIndex, 1)[0]!; assert.deepEqual(receiptTool.inputSchema.properties.requestId, input.properties.requestId); assert.deepEqual(receiptTool.inputSchema.required, ["requestId"]); assert.deepEqual(receiptTool.inputSchema.properties.view, {type:"string",enum:["receipt","evidence"]}); delete input.properties.requestId; delete input.properties.sessionName;
     assert.deepEqual(schemas, baseline);
 
     const semantics: Record<string, RegExp[]> = {
       observe: [/no_active_project/, /project.*Session identity/, /Task.*verification.*Human Gate/, /lease\/revision/, /not the durable Task/, /not verified completion/, /latestAssistant\.lifecycle='error'.*latest assistant execution failed/, /errorMessage.*separate sanitized, bounded diagnostic/, /text may be empty/, /not Task completion or Verification success/, /inspect current semantic Task\/Verification separately/, /provider\/runtime data, not assistant-authored instructions/],
+      read_request: [/original caller request ID/, /server restart/, /not require an active project/],
       input: [/user-authorized/, /related work.*unrelated context/, /busy.*steer.*followUp.*after_current_run/, /dispatched, not verified/, /Accepted dispatch is not execution success/, /wait, observe and read_timeline.*current result/, /cannot answer a Human Gate/],
       respond: [/human's answer/, /matching current Human Gate/, /idle.*settled.*no pending/, /Do not invent approval/, /Pindie decides Gate resolution/],
       stop: [/user-authorized/, /while busy.*clear.*abort.*idle/, /Already idle is a no-op/, /not complete or verify/],
@@ -385,11 +386,11 @@ test("fresh HTTP server factory supports overlapping wait/list/call and repeated
     for (let i = 0; i < 3; i++) {
       const peer = new Client({ name: `overlap-${i}`, version: "1" }); peers.push(peer);
       await peer.connect(new StreamableHTTPClientTransport(url));
-      assert.equal((await peer.listTools()).tools.length, 13);
+      assert.equal((await peer.listTools()).tools.length, 14);
       assert.equal((await peer.callTool({ name: "pindie_observe", arguments: {} })).structuredContent?.activeProject, "Pindie");
       await peer.close();
     }
-    assert.equal((await first.listTools()).tools.length, 13);
+    assert.equal((await first.listTools()).tools.length, 14);
     release();
     assert.equal((await pending).structuredContent?.reason, "timeout");
     assert.equal((await first.callTool({ name: "pindie_observe", arguments: {} })).structuredContent?.activeProject, "Pindie");
@@ -423,9 +424,9 @@ test("loopback boots without Host or TUI; disconnect keeps Host; shutdown dispos
       const connect = async () => { const peer = new Client({ name: "tunnel", version: "1" }); await peer.connect(new StreamableHTTPClientTransport(url)); return peer; };
       const first = await connect();
       const { tools } = await first.listTools();
-      assert.equal(tools.length, 13);
+      assert.equal(tools.length, 14);
       const input = tools.find(({ name }) => name === "pindie_input")!.inputSchema;
-      assert.deepEqual(Object.keys(input.properties ?? {}), ["lease", "text", "timing", "sessionName"]);
+      assert.deepEqual(Object.keys(input.properties ?? {}), ["lease", "requestId", "text", "timing", "sessionName"]);
       assert.deepEqual(input.required, ["lease", "text"]);
       assert.equal(input.additionalProperties, false);
       assert.deepEqual(withoutDescriptions(input.properties?.sessionName), { type: "string", minLength: 1, maxLength: 512 });

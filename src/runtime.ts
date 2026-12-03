@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import {
@@ -6,6 +7,7 @@ import {
   PindieLivenessTimeoutError,
   runBoundedOperation,
 } from "./liveness.ts";
+import { claimControlTaskOrigin } from "./control-task-origin.ts";
 import { EMPTY_STATE, type PindieState } from "./state.ts";
 import type { PindieStateStore } from "./store.ts";
 import {
@@ -128,6 +130,17 @@ export class PindieRuntime {
     return this.adoptExternal(latest);
   }
 
+  /** A read of committed State, never a refresh or an authority mutation. */
+  async inspectCommittedState(signal?: AbortSignal): Promise<PindieState> {
+    const projectRoot = this.requireProjectRoot();
+    const generation = this.authorityGeneration;
+    this.assertNoPendingSemanticMutation(projectRoot);
+    const committed = await this.store.load(projectRoot, signal);
+    this.assertCurrentAuthority(projectRoot, generation, signal);
+    this.assertNoPendingSemanticMutation(projectRoot);
+    return committed;
+  }
+
   async dispatch(event: PindieEvent, signal?: AbortSignal): Promise<TransitionResult> {
     const projectRoot = this.requireProjectRoot();
     this.assertNoPendingSemanticMutation(projectRoot);
@@ -193,12 +206,24 @@ export class PindieRuntime {
     if (result.state === state) return result;
     this.assertCurrentAuthority(projectRoot, generation, signal);
     this.assertNoPendingSemanticMutation(projectRoot);
-    await this.store.save(projectRoot, result.state, signal);
+    // Allocate identity only inside the authoritative locked commit. The
+    // reducer stays pure and tool inputs cannot supply an identity.
+    const task = result.state.task;
+    const newTask = event.type === "start_task" || event.type === "replace_task";
+    // Only a fresh start may claim the originating input. Explicit task
+    // replacement does not inherit or manufacture a Control assignment.
+    const origin = event.type === "start_task" && task !== null ? claimControlTaskOrigin(projectRoot) : undefined;
+    const nextState = task !== null && newTask
+      ? { ...result.state, task: { ...task, instanceId: randomUUID(), ...(origin === undefined ? {} : { dispatchOrigin: origin }) } }
+      : task?.humanGate && event.type === "open_human_gate"
+        ? { ...result.state, task: { ...task, humanGate: { ...task.humanGate, occurrenceId: randomUUID() } } }
+        : result.state;
+    await this.store.save(projectRoot, nextState, signal);
     this.assertCurrentAuthority(projectRoot, generation, signal);
     this.assertNoPendingSemanticMutation(projectRoot);
-    this.currentState = result.state;
-    if (event.type === "start_task" || event.type === "replace_task") this.occurrenceEpoch++;
-    return result;
+    this.currentState = nextState;
+    if (newTask) this.occurrenceEpoch++;
+    return { ok: true, state: nextState };
   }
 
   private adoptExternal(latest: PindieState): boolean {

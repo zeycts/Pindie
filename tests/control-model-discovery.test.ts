@@ -39,7 +39,7 @@ test("model discovery projects only current cached Pi registry metadata, indepen
   assert.equal(reads, 2);
 });
 
-test("observe models uses Control client discovery without changing the thirteen tools or writing", async () => {
+test("observe models uses Control client discovery without changing projects or writing", async () => {
   const root = await mkdtemp(join(tmpdir(), "pindie-model-discovery-"));
   await mkdir(join(root, "project"));
   const catalog = { source: "pi_available_registry_snapshot", models: [{ provider: "test", modelId: "one" }] };
@@ -68,7 +68,7 @@ test("observe models uses Control client discovery without changing the thirteen
     const result = await peer.callTool({ name: "pindie_observe", arguments: { view: "models" } });
     assert.deepEqual(result.structuredContent, catalog);
     assert.equal(reads, 1);
-    assert.equal((await peer.listTools()).tools.length, 13);
+    assert.equal((await peer.listTools()).tools.length, 14);
     assert.equal((await peer.callTool({ name: "pindie_observe", arguments: { view: "unknown" } })).isError, true);
   } finally { await peer.close(); await server.close(); await workspace.close(); await rm(root, { recursive: true }); }
 });

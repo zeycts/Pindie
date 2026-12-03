@@ -86,7 +86,7 @@ test("Control efficiency requires binding, returns only existing duration scope,
   } as unknown as PindieControlClient), /unbound/);
 });
 
-test("MCP efficiency stays optional, project-scoped, read-only and does not affect snapshot/models/13 tools", async () => {
+test("MCP efficiency stays optional, project-scoped, read-only and does not affect snapshot or models", async () => {
   const root = await mkdtemp(join(tmpdir(), "pindie-efficiency-"));
   await mkdir(join(root, "project"));
   let reads = 0;
@@ -115,7 +115,7 @@ test("MCP efficiency stays optional, project-scoped, read-only and does not affe
     assert.deepEqual(result.structuredContent, efficiency);
     assert.equal(reads, 1);
     const tools = (await peer.listTools()).tools;
-    assert.equal(tools.length, 13);
+    assert.equal(tools.length, 14);
     assert.deepEqual(tools.find((tool) => tool.name === "pindie_observe")?.annotations,
       { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.equal((await peer.callTool({ name: "pindie_observe", arguments: { view: "efficiency", lease: "extra" } })).isError, true);

@@ -43,7 +43,9 @@ interface SettlementHumanSignalInput {
 export type HumanSignalInput = CurrentHumanSignalInput | SettlementHumanSignalInput;
 
 function gateIdentity(gate: HumanGate): string {
-  return JSON.stringify([gate.kind, gate.question, gate.options ?? []]);
+  return gate.occurrenceId === undefined
+    ? JSON.stringify([gate.kind, gate.question, gate.options ?? []])
+    : `occurrence:${gate.occurrenceId}`;
 }
 
 function humanGateSignal(sessionId: string, gate: HumanGate): HumanSignalDecision {

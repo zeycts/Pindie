@@ -3,6 +3,10 @@ export interface PindieState {
 }
 
 export interface PindieTask {
+  /** Runtime-minted identity of this committed Task instance. Missing in legacy State. */
+  instanceId?: string;
+  /** Trusted single-prompt Control origin, when proven by the running host. */
+  dispatchOrigin?: TaskDispatchOrigin;
   goal: string;
   constraints: string[];
   successCriteria: SuccessCriterion[];
@@ -10,6 +14,22 @@ export interface PindieTask {
   verification: VerificationState;
   humanGate: HumanGate | null;
   completed: boolean;
+}
+
+export interface TaskDispatchOrigin {
+  readonly requestId: string;
+  readonly epoch: string;
+  readonly dispatchId: string;
+  readonly runId: string;
+}
+
+function validTaskDispatchOrigin(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const origin = value as Partial<TaskDispatchOrigin>;
+  return typeof origin.requestId === "string" && /^[A-Za-z0-9_-]{16,80}$/.test(origin.requestId) &&
+    typeof origin.epoch === "string" && /^[a-f0-9]{64}$/.test(origin.epoch) &&
+    typeof origin.dispatchId === "string" && origin.dispatchId.length > 0 && origin.dispatchId.length <= 256 &&
+    typeof origin.runId === "string" && origin.runId.length > 0 && origin.runId.length <= 256;
 }
 
 export interface SuccessCriterion {
@@ -36,9 +56,17 @@ export interface VerificationCheck {
 }
 
 export interface HumanGate {
+  /** Runtime-minted identity of this particular opening, not its wording. */
+  occurrenceId?: string;
   kind: "decision" | "approval" | "input";
   question: string;
   options?: string[];
+}
+
+const SEMANTIC_OCCURRENCE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+export function isSemanticOccurrenceId(value: unknown): value is string {
+  return typeof value === "string" && SEMANTIC_OCCURRENCE_ID.test(value);
 }
 
 export type TaskStatus =
@@ -102,6 +130,12 @@ export function validateState(state: PindieState): StateValidationResult {
   if (!task) return { ok: true };
 
   const errors: string[] = [];
+  if (task.instanceId !== undefined && !isSemanticOccurrenceId(task.instanceId))
+    errors.push("Task instance identity is invalid.");
+  if (task.dispatchOrigin !== undefined && (!isSemanticOccurrenceId(task.instanceId) || !validTaskDispatchOrigin(task.dispatchOrigin)))
+    errors.push("Task dispatch origin is invalid.");
+  if (task.humanGate?.occurrenceId !== undefined && !isSemanticOccurrenceId(task.humanGate.occurrenceId))
+    errors.push("Human Gate occurrence identity is invalid.");
   const criterionIds = task.successCriteria.map((criterion) => criterion.id);
   const criterionIdSet = new Set(criterionIds);
   const checkNames = task.verification.checks.map((check) => check.name);
